@@ -9,18 +9,18 @@ import {
   Modal,
   ActivityIndicator,
   Alert,
+  ScrollView,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
 import { useUser, useAuth } from '@clerk/expo';
-import { WebView } from 'react-native-webview';
 
 const BACKEND_API = (
   process.env.EXPO_PUBLIC_BACKEND_API || 'https://rethink-tug-barley.ngrok-free.dev'
 ).replace(/\/+$/, '');
-const RETURN_URL = `${BACKEND_API}/api/payhere/return`;
-const CANCEL_URL = `${BACKEND_API}/api/payhere/cancel`;
+
+type SimMethod = 'card' | 'lankaqr' | 'wallet';
 
 interface SubscriptionProps {
   onSubscribe: () => void;
@@ -39,11 +39,13 @@ export default function Subscription({
   const [showTrialPopup, setShowTrialPopup] = useState(false);
   const [actionLoading, setActionLoading] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
-  const [checkoutUrl, setCheckoutUrl] = useState<string | null>(null);
-  const [showSimulatorModal, setShowSimulatorModal] = useState(false);
-  const [checkoutCompleted, setCheckoutCompleted] = useState(false);
 
-  // Show a friendly message when the backend is offline or unreachable.
+  // PayHere-style simulated gateway state
+  const [showGatewayModal, setShowGatewayModal] = useState(false);
+  const [simOrderId, setSimOrderId] = useState('');
+  const [simMethod, setSimMethod] = useState<SimMethod>('card');
+  const [simProcessing, setSimProcessing] = useState(false);
+
   const showServerUnavailable = useCallback(() => {
     Alert.alert(
       'Server Unavailable',
@@ -86,8 +88,6 @@ export default function Subscription({
 
       setShowTrialPopup(!data.trialUsed);
     } catch {
-      // Intentionally do not log the caught fetch error. React Native LogBox
-      // would otherwise display the low-level Java connection exception.
       setShowTrialPopup(false);
       showServerUnavailable();
     } finally {
@@ -143,21 +143,45 @@ export default function Subscription({
     }
   };
 
-  const finalizeSubscriptionAfterReturn = async (orderRef: string) => {
-    if (!user?.id || checkoutCompleted) return;
-    setCheckoutCompleted(true);
-    setCheckoutUrl(null);
-    setShowSimulatorModal(false);
+  const openSimulatedGateway = () => {
+    if (actionLoading || simProcessing) return;
+
+    if (!user?.id) {
+      Alert.alert('Account Error', 'User session not found. Please sign in again.');
+      return;
+    }
+
+    const generatedOrderId = `PH_SIM_${selectedPlan.toUpperCase()}_${Date.now()}`;
+    setSimOrderId(generatedOrderId);
+    setSimMethod('card');
+    setShowGatewayModal(true);
+  };
+
+  const closeSimulatedGateway = () => {
+    if (simProcessing) return;
+    setShowGatewayModal(false);
+  };
+
+  const handleConfirmSimulatedPayment = async () => {
+    if (!user?.id || simProcessing) return;
+
+    setSimProcessing(true);
     setActionLoading(true);
 
     try {
+      // Brief realistic PayHere checkout processing delay
+      await new Promise((resolve) => setTimeout(resolve, 650));
+
+      const paymentRef = `${simOrderId}_${simMethod.toUpperCase()}`;
       const res = await fetch(`${BACKEND_API}/api/subscription/activate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           clerkId: user.id,
           planType: selectedPlan,
-          orderId: orderRef,
+          orderId: paymentRef,
+          simulated: true,
+          method: simMethod,
         }),
       });
 
@@ -166,66 +190,37 @@ export default function Subscription({
       try {
         data = JSON.parse(rawText);
       } catch {
-        setCheckoutCompleted(false);
         Alert.alert('Activation Error', `Unexpected server response (${res.status}).`);
         return;
       }
 
       if (res.ok) {
-        Alert.alert('Payment Successful', 'Your YatraGo subscription is now active!');
+        setShowGatewayModal(false);
+        Alert.alert(
+          'Simulated Payment Approved',
+          `Order ${simOrderId} succeeded. Your ${
+            selectedPlan === 'annual' ? 'Annual Plan' : 'Monthly Plan'
+          } is now active.`
+        );
         onSubscribe();
       } else {
-        setCheckoutCompleted(false);
         Alert.alert('Activation Error', data?.error || 'Could not activate subscription.');
       }
     } catch {
-      setCheckoutCompleted(false);
       showServerUnavailable();
     } finally {
+      setSimProcessing(false);
       setActionLoading(false);
     }
   };
 
-  const handleProceedToPayment = async () => {
-    if (actionLoading) return;
-
-    if (!user?.id) {
-      Alert.alert('Account Error', 'User session not found. Please sign in again.');
-      return;
-    }
-
-    setCheckoutCompleted(false);
-    setActionLoading(true);
-
-    try {
-      const cfgRes = await fetch(`${BACKEND_API}/api/payhere/config`);
-      const cfgRaw = await cfgRes.text();
-      let useSimulator = false;
-      try {
-        const cfg = JSON.parse(cfgRaw);
-        useSimulator = Boolean(cfg?.sandboxSimulator);
-      } catch {
-        useSimulator = false;
-      }
-
-      if (useSimulator) {
-        setShowSimulatorModal(true);
-        setActionLoading(false);
-        return;
-      }
-
-      const email = encodeURIComponent(user.primaryEmailAddress?.emailAddress || '');
-      const fullName = encodeURIComponent(user.fullName || '');
-      const url = `${BACKEND_API}/api/payhere/checkout-page?clerkId=${encodeURIComponent(
-        user.id
-      )}&planType=${encodeURIComponent(selectedPlan)}&email=${email}&fullName=${fullName}`;
-
-      setCheckoutUrl(url);
-    } catch {
-      showServerUnavailable();
-    } finally {
-      setActionLoading(false);
-    }
+  const handleDeclineSimulatedPayment = () => {
+    if (simProcessing) return;
+    setShowGatewayModal(false);
+    Alert.alert(
+      'Simulated Payment Declined',
+      `Order ${simOrderId} was declined (simulation only). No charge was made and your subscription was not activated.`
+    );
   };
 
   const handleSignOut = async () => {
@@ -250,8 +245,13 @@ export default function Subscription({
     );
   }
 
-  const planAmountText = selectedPlan === 'annual' ? 'LKR 4499.00' : 'LKR 499.99';
-  const planLabelText = selectedPlan === 'annual' ? 'Annual Plan' : 'Monthly Plan';
+  const planAmountText = selectedPlan === 'annual' ? 'LKR 4,499.00' : 'LKR 499.99';
+  const planLabelText =
+    selectedPlan === 'annual'
+      ? 'YatraGo Annual Pass (365 Days)'
+      : 'YatraGo Monthly Pass (30 Days)';
+  const customerEmail = user?.primaryEmailAddress?.emailAddress || 'commuter@yatrago.lk';
+  const customerName = user?.fullName || 'YatraGo Commuter';
 
   return (
     <LinearGradient
@@ -260,84 +260,204 @@ export default function Subscription({
       end={{ x: 0, y: 1 }}
       style={styles.container}
     >
-      {/* LOCAL SANDBOX SIMULATOR MODAL */}
+      {/* PAYHERE-STYLE SIMULATED PAYMENT GATEWAY MODAL */}
       <Modal
-        visible={showSimulatorModal}
+        visible={showGatewayModal}
         transparent={true}
         animationType="slide"
-        onRequestClose={() => setShowSimulatorModal(false)}
+        onRequestClose={closeSimulatedGateway}
       >
-        <View style={styles.modalBackdrop}>
-          <View style={styles.trialPopupCard}>
-            <Text style={styles.trialPopupTitle}>Dev Payment Simulator</Text>
-            <Text style={styles.trialPopupBody}>
-              {planLabelText} ({planAmountText}) for YatraGo. Simulate a PayHere Sandbox callback to test your subscription and expiry date.
-            </Text>
+        <View style={styles.gatewayBackdrop}>
+          <View style={styles.gatewayCard}>
+            {/* Gateway Top Bar */}
+            <View style={styles.gatewayHeader}>
+              <View>
+                <View style={styles.gatewayBrandRow}>
+                  <Ionicons name="shield-checkmark" size={18} color="#1E44A5" />
+                  <Text style={styles.gatewayBrandTitle}>PayHere Checkout (Simulated)</Text>
+                </View>
+                <Text style={styles.gatewaySubBadge}>
+                  DEMO / SIMULATION ONLY • NO REAL CHARGE
+                </Text>
+              </View>
 
-            <TouchableOpacity
-              style={styles.trialButton}
-              onPress={() =>
-                finalizeSubscriptionAfterReturn(`SIM_${selectedPlan.toUpperCase()}_${Date.now()}`)
-              }
+              <TouchableOpacity
+                onPress={closeSimulatedGateway}
+                style={styles.gatewayCloseBtn}
+                disabled={simProcessing}
+              >
+                <Ionicons name="close" size={20} color="#374151" />
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView
+              showsVerticalScrollIndicator={false}
+              contentContainerStyle={styles.gatewayScrollBody}
             >
-              <Text style={styles.trialButtonText}>Simulate Successful Payment</Text>
-            </TouchableOpacity>
+              {/* Order Summary Box */}
+              <View style={styles.orderSummaryBox}>
+                <View style={styles.orderRow}>
+                  <Text style={styles.orderMetaLabel}>Merchant</Text>
+                  <Text style={styles.orderMetaValue}>YatraGo Sri Lanka</Text>
+                </View>
+                <View style={styles.orderRow}>
+                  <Text style={styles.orderMetaLabel}>Order ID</Text>
+                  <Text style={styles.orderMetaMono} numberOfLines={1}>
+                    {simOrderId}
+                  </Text>
+                </View>
+                <View style={styles.orderRow}>
+                  <Text style={styles.orderMetaLabel}>Package</Text>
+                  <Text style={styles.orderMetaValue}>{planLabelText}</Text>
+                </View>
+                <View style={styles.orderRow}>
+                  <Text style={styles.orderMetaLabel}>Commuter</Text>
+                  <Text style={styles.orderMetaValue} numberOfLines={1}>
+                    {customerName} ({customerEmail})
+                  </Text>
+                </View>
+                <View style={styles.orderDivider} />
+                <View style={styles.orderTotalRow}>
+                  <Text style={styles.orderTotalLabel}>Total Amount</Text>
+                  <Text style={styles.orderTotalAmount}>{planAmountText}</Text>
+                </View>
+              </View>
 
-            <TouchableOpacity
-              style={styles.simDeclineButton}
-              onPress={() => {
-                setShowSimulatorModal(false);
-                Alert.alert('Payment Declined', 'Simulated failed payment. Subscription not activated.');
-                setActionLoading(false);
-              }}
-            >
-              <Text style={styles.simDeclineText}>Simulate Failed Payment</Text>
-            </TouchableOpacity>
+              {/* Simulated Payment Method Selector */}
+              <Text style={styles.sectionLabel}>Select Simulated Payment Method</Text>
 
-            <TouchableOpacity onPress={() => { setShowSimulatorModal(false); setActionLoading(false); }}>
-              <Text style={styles.simCancelText}>Cancel</Text>
-            </TouchableOpacity>
+              <TouchableOpacity
+                style={[
+                  styles.methodOption,
+                  simMethod === 'card' && styles.methodOptionSelected,
+                ]}
+                activeOpacity={0.8}
+                disabled={simProcessing}
+                onPress={() => setSimMethod('card')}
+              >
+                <Ionicons
+                  name="card-outline"
+                  size={20}
+                  color={simMethod === 'card' ? '#1E44A5' : '#4B5563'}
+                />
+                <View style={styles.methodTextWrap}>
+                  <Text
+                    style={[
+                      styles.methodTitle,
+                      simMethod === 'card' && styles.methodTitleSelected,
+                    ]}
+                  >
+                    Visa / Mastercard (Demo Card •••• 4242)
+                  </Text>
+                  <Text style={styles.methodSubtitle}>3D-Secure simulated card authorization</Text>
+                </View>
+                <Ionicons
+                  name={simMethod === 'card' ? 'radio-button-on' : 'radio-button-off'}
+                  size={20}
+                  color={simMethod === 'card' ? '#1E44A5' : '#9CA3AF'}
+                />
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={[
+                  styles.methodOption,
+                  simMethod === 'lankaqr' && styles.methodOptionSelected,
+                ]}
+                activeOpacity={0.8}
+                disabled={simProcessing}
+                onPress={() => setSimMethod('lankaqr')}
+              >
+                <Ionicons
+                  name="qr-code-outline"
+                  size={20}
+                  color={simMethod === 'lankaqr' ? '#1E44A5' : '#4B5563'}
+                />
+                <View style={styles.methodTextWrap}>
+                  <Text
+                    style={[
+                      styles.methodTitle,
+                      simMethod === 'lankaqr' && styles.methodTitleSelected,
+                    ]}
+                  >
+                    LankaQR / Bank Transfer (Simulated)
+                  </Text>
+                  <Text style={styles.methodSubtitle}>Instant QR payment confirmation simulation</Text>
+                </View>
+                <Ionicons
+                  name={simMethod === 'lankaqr' ? 'radio-button-on' : 'radio-button-off'}
+                  size={20}
+                  color={simMethod === 'lankaqr' ? '#1E44A5' : '#9CA3AF'}
+                />
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={[
+                  styles.methodOption,
+                  simMethod === 'wallet' && styles.methodOptionSelected,
+                ]}
+                activeOpacity={0.8}
+                disabled={simProcessing}
+                onPress={() => setSimMethod('wallet')}
+              >
+                <Ionicons
+                  name="wallet-outline"
+                  size={20}
+                  color={simMethod === 'wallet' ? '#1E44A5' : '#4B5563'}
+                />
+                <View style={styles.methodTextWrap}>
+                  <Text
+                    style={[
+                      styles.methodTitle,
+                      simMethod === 'wallet' && styles.methodTitleSelected,
+                    ]}
+                  >
+                    Mobile Wallet / iPay (Simulated)
+                  </Text>
+                  <Text style={styles.methodSubtitle}>Local Sri Lankan wallet checkout simulation</Text>
+                </View>
+                <Ionicons
+                  name={simMethod === 'wallet' ? 'radio-button-on' : 'radio-button-off'}
+                  size={20}
+                  color={simMethod === 'wallet' ? '#1E44A5' : '#9CA3AF'}
+                />
+              </TouchableOpacity>
+
+              {/* Simulation Action Buttons */}
+              <TouchableOpacity
+                style={[styles.payApproveBtn, simProcessing && styles.btnDisabled]}
+                activeOpacity={0.85}
+                disabled={simProcessing}
+                onPress={handleConfirmSimulatedPayment}
+              >
+                {simProcessing ? (
+                  <View style={styles.processingRow}>
+                    <ActivityIndicator size="small" color="#FFFFFF" />
+                    <Text style={styles.payApproveText}>Processing Simulated Payment...</Text>
+                  </View>
+                ) : (
+                  <Text style={styles.payApproveText}>Pay {planAmountText} (Simulate Success)</Text>
+                )}
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={[styles.payDeclineBtn, simProcessing && styles.btnDisabled]}
+                activeOpacity={0.85}
+                disabled={simProcessing}
+                onPress={handleDeclineSimulatedPayment}
+              >
+                <Text style={styles.payDeclineText}>Simulate Failed / Declined Payment</Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.payCancelLinkBtn}
+                disabled={simProcessing}
+                onPress={closeSimulatedGateway}
+              >
+                <Text style={styles.simCancelText}>Cancel & Return to Plans</Text>
+              </TouchableOpacity>
+            </ScrollView>
           </View>
         </View>
-      </Modal>
-
-      {/* PAYHERE SANDBOX WEBVIEW MODAL */}
-      <Modal
-        visible={Boolean(checkoutUrl)}
-        animationType="slide"
-        onRequestClose={() => { setCheckoutUrl(null); setActionLoading(false); }}
-      >
-        <SafeAreaView style={styles.webviewContainer}>
-          <View style={styles.webviewHeader}>
-            <Text style={styles.webviewTitle}>PayHere Sandbox Checkout</Text>
-            <TouchableOpacity
-              onPress={() => { setCheckoutUrl(null); setActionLoading(false); }}
-              style={styles.webviewCloseBtn}
-            >
-              <Ionicons name="close" size={22} color="#111827" />
-            </TouchableOpacity>
-          </View>
-
-          {checkoutUrl && (
-            <WebView
-              source={{ uri: checkoutUrl }}
-              javaScriptEnabled
-              domStorageEnabled
-              onNavigationStateChange={(navState) => {
-                const currentUrl = navState.url || '';
-                if (currentUrl.startsWith(RETURN_URL)) {
-                  finalizeSubscriptionAfterReturn(
-                    `PAYHERE_${selectedPlan.toUpperCase()}_${Date.now()}`
-                  );
-                } else if (currentUrl.startsWith(CANCEL_URL)) {
-                  setCheckoutUrl(null);
-                  setActionLoading(false);
-                  Alert.alert('Payment Canceled', 'Your payment was canceled.');
-                }
-              }}
-            />
-          )}
-        </SafeAreaView>
       </Modal>
 
       {/* MANDATORY 7-DAY TRIAL POPUP */}
@@ -422,13 +542,9 @@ export default function Subscription({
             onPress={() => setSelectedPlan('monthly')}
             activeOpacity={0.8}
           >
-            <View style={styles.badge}>
-              <Text style={styles.badgeText}>BEST VALUE</Text>
-            </View>
-
             <View>
               <Text style={styles.planTitle}>Monthly Plan</Text>
-              <Text style={styles.planDescription}>Billed every month</Text>
+              <Text style={styles.planDescription}>Billed every month (30 days)</Text>
             </View>
 
             <View style={styles.priceContainer}>
@@ -445,9 +561,13 @@ export default function Subscription({
             onPress={() => setSelectedPlan('annual')}
             activeOpacity={0.8}
           >
+            <View style={styles.badge}>
+              <Text style={styles.badgeText}>BEST VALUE</Text>
+            </View>
+
             <View>
               <Text style={styles.planTitle}>Annual Plan</Text>
-              <Text style={styles.planDescription}>Billed yearly</Text>
+              <Text style={styles.planDescription}>Billed yearly (365 days)</Text>
             </View>
 
             <View style={styles.priceContainer}>
@@ -460,7 +580,7 @@ export default function Subscription({
         <View style={styles.footer}>
           <TouchableOpacity
             style={styles.continueButton}
-            onPress={handleProceedToPayment}
+            onPress={openSimulatedGateway}
             activeOpacity={0.8}
             disabled={actionLoading}
           >
@@ -480,7 +600,7 @@ export default function Subscription({
           </TouchableOpacity>
 
           <Text style={styles.termsText}>
-            Subscriptions automatically renew unless canceled. Cancel anytime in your wallet settings.
+            Simulated PayHere checkout for testing & demonstration. Subscriptions automatically renew unless canceled.
           </Text>
         </View>
       </SafeAreaView>
@@ -624,15 +744,6 @@ const styles = StyleSheet.create({
     marginBottom: 12,
   },
   trialButtonText: { color: '#FFFFFF', fontSize: 16, fontWeight: '700' },
-  simDeclineButton: {
-    width: '100%',
-    backgroundColor: '#FEE2E2',
-    paddingVertical: 13,
-    borderRadius: 30,
-    alignItems: 'center',
-    marginBottom: 12,
-  },
-  simDeclineText: { color: '#B91C1C', fontSize: 14, fontWeight: '700' },
   simCancelText: { color: '#6B7280', fontSize: 14, fontWeight: '600', marginTop: 4 },
   trialNoticeText: {
     fontSize: 11.5,
@@ -641,16 +752,179 @@ const styles = StyleSheet.create({
     lineHeight: 16,
   },
 
-  webviewContainer: { flex: 1, backgroundColor: '#FFFFFF' },
-  webviewHeader: {
+  // Simulated Gateway Styles
+  gatewayBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(15, 28, 63, 0.88)',
+    justifyContent: 'flex-end',
+  },
+  gatewayCard: {
+    backgroundColor: '#FFFFFF',
+    borderTopLeftRadius: 28,
+    borderTopRightRadius: 28,
+    maxHeight: '90%',
+    paddingTop: 18,
+    paddingHorizontal: 20,
+    paddingBottom: 24,
+  },
+  gatewayHeader: {
     flexDirection: 'row',
-    alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 16,
-    paddingVertical: 12,
+    alignItems: 'flex-start',
+    paddingBottom: 14,
     borderBottomWidth: 1,
     borderBottomColor: '#E5E7EB',
   },
-  webviewTitle: { fontSize: 16, fontWeight: '700', color: '#111827' },
-  webviewCloseBtn: { padding: 4 },
+  gatewayBrandRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  gatewayBrandTitle: {
+    fontSize: 17,
+    fontWeight: '800',
+    color: '#0F1C3F',
+  },
+  gatewaySubBadge: {
+    marginTop: 4,
+    fontSize: 10.5,
+    fontWeight: '700',
+    color: '#1E44A5',
+    letterSpacing: 0.4,
+  },
+  gatewayCloseBtn: {
+    padding: 4,
+  },
+  gatewayScrollBody: {
+    paddingTop: 14,
+    paddingBottom: 10,
+  },
+  orderSummaryBox: {
+    backgroundColor: '#F8FAFC',
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    borderRadius: 16,
+    padding: 14,
+    marginBottom: 16,
+    gap: 8,
+  },
+  orderRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    gap: 12,
+  },
+  orderMetaLabel: {
+    fontSize: 12.5,
+    color: '#64748B',
+    fontWeight: '600',
+  },
+  orderMetaValue: {
+    fontSize: 12.5,
+    color: '#0F172A',
+    fontWeight: '700',
+    flexShrink: 1,
+    textAlign: 'right',
+  },
+  orderMetaMono: {
+    fontSize: 11.5,
+    color: '#1E44A5',
+    fontWeight: '700',
+    flexShrink: 1,
+    textAlign: 'right',
+  },
+  orderDivider: {
+    height: 1,
+    backgroundColor: '#E2E8F0',
+    marginVertical: 4,
+  },
+  orderTotalRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  orderTotalLabel: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#0F172A',
+  },
+  orderTotalAmount: {
+    fontSize: 18,
+    fontWeight: '800',
+    color: '#1E44A5',
+  },
+  sectionLabel: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#374151',
+    marginBottom: 10,
+  },
+  methodOption: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderWidth: 1.5,
+    borderColor: '#E5E7EB',
+    borderRadius: 14,
+    padding: 12,
+    marginBottom: 10,
+    backgroundColor: '#FFFFFF',
+    gap: 10,
+  },
+  methodOptionSelected: {
+    borderColor: '#1E44A5',
+    backgroundColor: '#EFF6FF',
+  },
+  methodTextWrap: {
+    flex: 1,
+  },
+  methodTitle: {
+    fontSize: 13.5,
+    fontWeight: '700',
+    color: '#1F2937',
+  },
+  methodTitleSelected: {
+    color: '#1E44A5',
+  },
+  methodSubtitle: {
+    fontSize: 11.5,
+    color: '#6B7280',
+    marginTop: 2,
+  },
+  payApproveBtn: {
+    marginTop: 8,
+    backgroundColor: '#1E44A5',
+    paddingVertical: 15,
+    borderRadius: 30,
+    alignItems: 'center',
+    marginBottom: 10,
+  },
+  payApproveText: {
+    color: '#FFFFFF',
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  processingRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  payDeclineBtn: {
+    backgroundColor: '#FEE2E2',
+    paddingVertical: 13,
+    borderRadius: 30,
+    alignItems: 'center',
+    marginBottom: 8,
+  },
+  payDeclineText: {
+    color: '#B91C1C',
+    fontSize: 13.5,
+    fontWeight: '700',
+  },
+  payCancelLinkBtn: {
+    alignItems: 'center',
+    paddingVertical: 6,
+  },
+  btnDisabled: {
+    opacity: 0.6,
+  },
 });

@@ -3,7 +3,6 @@ require('dotenv').config();
 const express = require('express');
 const mongoose = require('mongoose');
 const cors = require('cors');
-const crypto = require('crypto');
 const {
   haversineMeters,
   normalizeQuery,
@@ -43,10 +42,7 @@ const SERVER_BASE_URL = (process.env.SERVER_BASE_URL || `http://10.200.39.43:${P
 );
 
 const PAYHERE_MERCHANT_ID = process.env.PAYHERE_MERCHANT_ID || '1239428';
-const PAYHERE_MERCHANT_SECRET = process.env.PAYHERE_MERCHANT_SECRET || '';
-const SANDBOX_SIMULATOR =
-  process.env.SANDBOX_SIMULATOR === 'true' ||
-  process.env.PAYHERE_SANDBOX_SIMULATOR === 'true';
+const SIMULATED_PAYMENT_GATEWAY = true;
 
 mongoose
   .connect(MONGO_URI)
@@ -158,31 +154,8 @@ const Route = mongoose.models.Route || mongoose.model('Route', RouteSchema);
 const Bus = mongoose.models.Bus || mongoose.model('Bus', BusSchema);
 
 // ==========================================
-// PAYHERE & SUBSCRIPTION HELPERS
+// SIMULATED PAYMENT GATEWAY & SUBSCRIPTION HELPERS
 // ==========================================
-
-function md5Upper(str) {
-  return crypto.createHash('md5').update(str).digest('hex').toUpperCase();
-}
-
-function generatePayHereCheckoutHash({ merchantId, orderId, amountFormatted, currency, merchantSecret }) {
-  const hashedSecret = md5Upper(merchantSecret);
-  return md5Upper(`${merchantId}${orderId}${amountFormatted}${currency}${hashedSecret}`);
-}
-
-function generatePayHereNotifySig({
-  merchantId,
-  orderId,
-  payhereAmount,
-  payhereCurrency,
-  statusCode,
-  merchantSecret,
-}) {
-  const hashedSecret = md5Upper(merchantSecret);
-  return md5Upper(
-    `${merchantId}${orderId}${payhereAmount}${payhereCurrency}${statusCode}${hashedSecret}`
-  );
-}
 
 async function applyPaidSubscription(clerkId, planType, paymentId) {
   if (!clerkId || !['monthly', 'annual'].includes(planType)) {
@@ -207,25 +180,26 @@ async function applyPaidSubscription(clerkId, planType, paymentId) {
     expiresAt.setDate(expiresAt.getDate() + 30);
   }
 
+  const resolvedPaymentId = paymentId || `SIM_PAY_${Date.now()}`;
+
   user.subscription = {
     planType,
     status: 'active',
     subscribedAt: now,
     expiresAt,
-    lastPaymentId: paymentId || `PAY_${Date.now()}`,
+    lastPaymentId: resolvedPaymentId,
   };
 
   await user.save();
 
   const amount = planType === 'annual' ? 4499.0 : 499.99;
-  const orderId = String(paymentId || `ORDER_${Date.now()}`);
 
   await Transaction.findOneAndUpdate(
-    { orderId },
+    { orderId: resolvedPaymentId },
     {
       clerkId,
-      orderId,
-      paymentId: String(paymentId || orderId),
+      orderId: resolvedPaymentId,
+      paymentId: resolvedPaymentId,
       planType,
       amount,
       currency: 'LKR',
@@ -243,7 +217,7 @@ async function applyPaidSubscription(clerkId, planType, paymentId) {
 // ==========================================
 
 // ==========================================
-// USER, TRIAL & PAYHERE SUBSCRIPTION ROUTES
+// USER, TRIAL & SIMULATED PAYMENT ROUTES
 // ==========================================
 
 app.get('/api/user/status/:clerkId', async (req, res) => {
@@ -325,12 +299,18 @@ app.get('/api/transactions/:clerkId', async (req, res) => {
 app.get('/api/payhere/config', (req, res) => {
   res.json({
     success: true,
-    sandboxSimulator: SANDBOX_SIMULATOR,
+    simulated: SIMULATED_PAYMENT_GATEWAY,
+    sandboxSimulator: SIMULATED_PAYMENT_GATEWAY,
     merchantId: PAYHERE_MERCHANT_ID,
+    currency: 'LKR',
+    packages: {
+      monthly: { planType: 'monthly', label: 'Monthly Plan', amount: 499.99, days: 30 },
+      annual: { planType: 'annual', label: 'Annual Plan', amount: 4499.0, days: 365 },
+    },
   });
 });
 
-app.post('/api/payhere/create-checkout', (req, res) => {
+app.post('/api/payhere/create-checkout', async (req, res) => {
   try {
     const { clerkId, planType, email, fullName } = req.body;
 
@@ -338,176 +318,41 @@ app.post('/api/payhere/create-checkout', (req, res) => {
       return res.status(400).json({ error: 'Valid clerkId and planType are required.' });
     }
 
-    if (!PAYHERE_MERCHANT_SECRET) {
-      return res.status(500).json({ error: 'PAYHERE_MERCHANT_SECRET is not configured in .env.' });
-    }
-
+    const amount = planType === 'annual' ? 4499.0 : 499.99;
     const amountFormatted = planType === 'annual' ? '4499.00' : '499.99';
     const currency = 'LKR';
-    const orderId = `YATRA_${planType.toUpperCase()}_${Date.now()}`;
+    const orderId = `PH_SIM_${planType.toUpperCase()}_${Date.now()}`;
     const items = planType === 'annual' ? 'YatraGo Annual Commuter Pass' : 'YatraGo Monthly Commuter Pass';
 
-    const hash = generatePayHereCheckoutHash({
-      merchantId: PAYHERE_MERCHANT_ID,
-      orderId,
-      amountFormatted,
-      currency,
-      merchantSecret: PAYHERE_MERCHANT_SECRET,
-    });
-
-    const nameParts = String(fullName || 'YatraGo Commuter').trim().split(/\s+/);
-    const firstName = nameParts[0] || 'YatraGo';
-    const lastName = nameParts.slice(1).join(' ') || 'Commuter';
-
-    const returnUrl = `${SERVER_BASE_URL}/api/payhere/return`;
-    const cancelUrl = `${SERVER_BASE_URL}/api/payhere/cancel`;
-    const notifyUrl = `${SERVER_BASE_URL}/api/payhere/notify`;
+    await Transaction.findOneAndUpdate(
+      { orderId },
+      {
+        clerkId: String(clerkId),
+        orderId,
+        paymentId: null,
+        planType,
+        amount,
+        currency,
+        status: 'pending',
+      },
+      { upsert: true, new: true }
+    );
 
     return res.json({
       success: true,
-      checkoutUrl: 'https://sandbox.payhere.lk/pay/checkout',
-      returnUrl,
-      cancelUrl,
-      fields: {
-        merchant_id: PAYHERE_MERCHANT_ID,
-        return_url: returnUrl,
-        cancel_url: cancelUrl,
-        notify_url: notifyUrl,
-        order_id: orderId,
-        items,
-        currency,
-        amount: amountFormatted,
-        first_name: firstName,
-        last_name: lastName,
-        email: String(email || 'commuter@yatrago.com'),
-        phone: '0771234567',
-        address: 'No. 1, Galle Road',
-        city: 'Colombo',
-        country: 'Sri Lanka',
-        custom_1: String(clerkId),
-        custom_2: planType,
-        hash,
+      simulated: true,
+      merchantId: PAYHERE_MERCHANT_ID,
+      orderId,
+      items,
+      currency,
+      amountFormatted,
+      customer: {
+        email: String(email || 'commuter@yatrago.lk'),
+        fullName: String(fullName || 'YatraGo Commuter'),
       },
     });
   } catch (error) {
     return res.status(500).json({ error: error.message });
-  }
-});
-
-app.get('/api/payhere/checkout-page', (req, res) => {
-  const { clerkId, planType, email, fullName } = req.query;
-
-  if (!clerkId || !['monthly', 'annual'].includes(String(planType))) {
-    return res.status(400).send('Invalid checkout parameters.');
-  }
-
-  if (!PAYHERE_MERCHANT_SECRET) {
-    return res.status(500).send('PAYHERE_MERCHANT_SECRET is missing in .env.');
-  }
-
-  const plan = String(planType);
-  const amountFormatted = plan === 'annual' ? '4499.00' : '499.99';
-  const currency = 'LKR';
-  const orderId = `YATRA_${plan.toUpperCase()}_${Date.now()}`;
-  const items = plan === 'annual' ? 'YatraGo Annual Commuter Pass' : 'YatraGo Monthly Commuter Pass';
-
-  const hash = generatePayHereCheckoutHash({
-    merchantId: PAYHERE_MERCHANT_ID,
-    orderId,
-    amountFormatted,
-    currency,
-    merchantSecret: PAYHERE_MERCHANT_SECRET,
-  });
-
-  const nameParts = String(fullName || 'YatraGo Commuter').trim().split(/\s+/);
-  const firstName = nameParts[0] || 'YatraGo';
-  const lastName = nameParts.slice(1).join(' ') || 'Commuter';
-
-  const returnUrl = `${SERVER_BASE_URL}/api/payhere/return`;
-  const cancelUrl = `${SERVER_BASE_URL}/api/payhere/cancel`;
-  const notifyUrl = `${SERVER_BASE_URL}/api/payhere/notify`;
-
-  const fields = {
-    merchant_id: PAYHERE_MERCHANT_ID,
-    return_url: returnUrl,
-    cancel_url: cancelUrl,
-    notify_url: notifyUrl,
-    order_id: orderId,
-    items,
-    currency,
-    amount: amountFormatted,
-    first_name: firstName,
-    last_name: lastName,
-    email: String(email || 'commuter@yatrago.com'),
-    phone: '0771234567',
-    address: 'No. 1, Galle Road',
-    city: 'Colombo',
-    country: 'Sri Lanka',
-    custom_1: String(clerkId),
-    custom_2: plan,
-    hash,
-  };
-
-  const inputsHtml = Object.entries(fields)
-    .map(([k, v]) => `<input type="hidden" name="${k}" value="${String(v).replace(/"/g, '&quot;')}" />`)
-    .join('\n');
-
-  res.send(`
-    <!DOCTYPE html>
-    <html>
-      <head><meta name="viewport" content="width=device-width, initial-scale=1.0" /></head>
-      <body style="background:#0F1C3F;color:#fff;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;">
-        <p>Connecting to PayHere Sandbox...</p>
-        <form id="phForm" method="POST" action="https://sandbox.payhere.lk/pay/checkout">
-          ${inputsHtml}
-        </form>
-        <script>document.getElementById('phForm').submit();</script>
-      </body>
-    </html>
-  `);
-});
-
-app.get('/api/payhere/return', (req, res) => {
-  res.send('<html><body><h3>Payment completed. Returning to YatraGo...</h3></body></html>');
-});
-
-app.get('/api/payhere/cancel', (req, res) => {
-  res.send('<html><body><h3>Payment canceled. Returning to YatraGo...</h3></body></html>');
-});
-
-app.post('/api/payhere/notify', async (req, res) => {
-  try {
-    const {
-      merchant_id,
-      order_id,
-      payhere_amount,
-      payhere_currency,
-      status_code,
-      md5sig,
-      custom_1: clerkId,
-      custom_2: planType,
-      payment_id,
-    } = req.body;
-
-    if (!PAYHERE_MERCHANT_SECRET) return res.sendStatus(500);
-
-    const localSig = generatePayHereNotifySig({
-      merchantId: merchant_id,
-      orderId: order_id,
-      payhereAmount: payhere_amount,
-      payhereCurrency: payhere_currency,
-      statusCode: status_code,
-      merchantSecret: PAYHERE_MERCHANT_SECRET,
-    });
-
-    if (localSig === md5sig && String(status_code) === '2' && clerkId) {
-      await applyPaidSubscription(clerkId, planType, payment_id || order_id);
-    }
-
-    return res.sendStatus(200);
-  } catch (err) {
-    console.error('[PayHere Notify Error]', err);
-    return res.sendStatus(500);
   }
 });
 
@@ -522,6 +367,7 @@ app.post('/api/subscription/activate', async (req, res) => {
 
     return res.json({
       success: true,
+      simulated: true,
       message: `${planType} subscription activated!`,
       subscription: result.subscription,
     });
@@ -576,7 +422,6 @@ app.post('/api/transit/filtered-data', async (req, res) => {
       Bus.find({ status: 'active' }).lean(),
     ]);
 
-    // 1. All bus stops within the user's selected radius around pickup/current location
     const stopsInsideRadius = allStops
       .map((stop) => {
         const sc = getStopCoords(stop);
@@ -594,7 +439,6 @@ app.post('/api/transit/filtered-data', async (req, res) => {
     const nearbyStopById = new Map(stopsInsideRadius.map((s) => [String(s._id), s]));
     const destReachRadiusMeters = Math.max(searchRadius, 4000);
 
-    // 2. Match directional routes that travel toward the selected destination
     const routeEntries = allRoutes
       .map((route) => {
         const orderedStops = [...(route.stops || [])]
@@ -668,7 +512,6 @@ app.post('/api/transit/filtered-data', async (req, res) => {
       return res.status(200).json({ success: true, buses: [], stops: [] });
     }
 
-    // 3. Deduplicate nearby stops belonging to the matching directional route(s)
     const validStopsMap = new Map();
     routeEntries.forEach(({ matchingNearbyStops }) => {
       matchingNearbyStops.forEach((stop) => {
@@ -687,7 +530,6 @@ app.post('/api/transit/filtered-data', async (req, res) => {
       routeById.set(String(entry.route._id), entry);
     });
 
-    // 4. Filter active buses whose routeId points to a matching directional route and haven't passed the relevant stop
     const filteredBuses = activeBuses.filter((bus) => {
       const busCoords = bus?.currentLocation?.coordinates;
       if (!Array.isArray(busCoords) || busCoords.length < 2) return false;
